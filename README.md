@@ -298,10 +298,18 @@ sess.write_trace("gemm_trace.json", opt);
 | `sess.set_region_names({"r0", "r1", ...})` | Name regions for trace output |
 | `sess.set_block_filter({0, 1, 2})` | Trace only selected blocks |
 | `sess.clear_block_filter()` | Remove filter (trace all blocks) |
-| `sess.init(cap, grid_x, threads)` | Allocate device buffers |
-| `sess.reset()` | Zero counters for new run |
+| `sess.init(cap, grid_x, threads, stream)` | Allocate buffers and reset counters on the supplied stream (default: stream 0) |
+| `sess.reset(stream)` | Zero counters on the supplied CUDA stream (default: stream 0) |
 | `sess.global_buffer()` | Get `GlobalBuffer` to pass to kernel |
-| `sess.write_trace(path, opt)` | Post-process and write output files |
+| `sess.write_trace(path, opt, stream)` | Wait for the supplied stream, post-process and write files (default: stream 0) |
+
+For a nondefault-stream launch, pass the same stream to initialization, reset,
+the kernel launch, and collection. CUDA errors throw `std::runtime_error`, invalid
+buffer/launch configurations throw `std::invalid_argument`, and failed file
+opens/writes/flushes throw I/O exceptions. Failed initialization frees partially
+allocated buffers. Applications embedding IKP can catch these errors instead of
+the profiler exiting the process; fatal CUDA context errors still require
+application-level recovery or process isolation.
 
 ### TraceWriteOptions
 

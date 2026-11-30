@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -47,10 +48,9 @@ struct TraceWriteOptions {
   uint32_t block_region_topk_regions_per_block = 0;
 };
 
-inline void check_cuda(cudaError_t e, const char* msg) {
-  if (e != cudaSuccess) {
-    std::fprintf(stderr, "%s: %s\n", msg, cudaGetErrorString(e));
-    std::exit(1);
+inline void check_cuda(cudaError_t status, const char* msg) {
+  if (status != cudaSuccess) {
+    throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(status));
   }
 }
 
@@ -105,29 +105,39 @@ class HostSession {
 
   ~HostSession() { destroy(); }
 
-  void init(uint32_t per_warp_cap, uint32_t grid_x, uint32_t threads_per_block) {
+  void init(uint32_t per_warp_cap, uint32_t grid_x, uint32_t threads_per_block,
+            cudaStream_t stream = nullptr) {
     destroy();
     if (per_warp_cap == 0 || (per_warp_cap & (per_warp_cap - 1u)) != 0u) {
-      std::fprintf(stderr,
-                   "intra_kernel_profiler::trace: per_warp_cap must be power-of-2 and >0 (got %u)\n",
-                   per_warp_cap);
-      std::exit(1);
+      throw std::invalid_argument("intra_kernel_profiler::trace: per_warp_cap must be power-of-2 and >0");
+    }
+    if (grid_x == 0 || grid_x > 65535 || threads_per_block == 0 || threads_per_block > 1024) {
+      throw std::invalid_argument("intra_kernel_profiler::trace: invalid 1D launch dimensions");
     }
     per_warp_cap_ = per_warp_cap;
     blocks_ = grid_x;
     warps_per_block_ = (threads_per_block + 31u) / 32u;
     const uint32_t total_slots = blocks_ * warps_per_block_;
     const size_t total_events = size_t(total_slots) * size_t(per_warp_cap_);
-    check_cuda(cudaMalloc(&d_events_, sizeof(Event) * total_events), "cudaMalloc events");
-    check_cuda(cudaMalloc(&d_counters_, sizeof(uint32_t) * total_slots), "cudaMalloc counters");
-    gbuf_ = GlobalBuffer{d_events_, d_counters_};
-    reset();
+    if (total_events > UINT32_MAX) {
+      destroy();
+      throw std::invalid_argument("intra_kernel_profiler::trace: event offsets exceed 32 bits");
+    }
+    try {
+      check_cuda(cudaMalloc(&d_events_, sizeof(Event) * total_events), "cudaMalloc events");
+      check_cuda(cudaMalloc(&d_counters_, sizeof(uint32_t) * total_slots), "cudaMalloc counters");
+      gbuf_ = GlobalBuffer{d_events_, d_counters_};
+      reset(stream);
+    } catch (...) {
+      destroy();
+      throw;
+    }
   }
 
-  void reset() {
+  void reset(cudaStream_t stream = nullptr) {
     const uint32_t total_slots = blocks_ * warps_per_block_;
     if (d_counters_) {
-      check_cuda(cudaMemset(d_counters_, 0, sizeof(uint32_t) * total_slots), "reset counters");
+      check_cuda(cudaMemsetAsync(d_counters_, 0, sizeof(uint32_t) * total_slots, stream), "reset counters");
     }
   }
 
@@ -193,7 +203,9 @@ class HostSession {
     return p;
   }
 
-  void write_trace(const std::string& path, const TraceWriteOptions& opt = TraceWriteOptions{}) {
+  void write_trace(const std::string& path, const TraceWriteOptions& opt = TraceWriteOptions{},
+                   cudaStream_t stream = nullptr) {
+    check_cuda(cudaStreamSynchronize(stream), "wait for trace stream");
     const uint32_t total_slots = blocks_ * warps_per_block_;
     std::vector<uint32_t> counts(total_slots);
     check_cuda(cudaMemcpy(counts.data(), d_counters_, sizeof(uint32_t) * total_slots,
@@ -267,6 +279,7 @@ class HostSession {
 
     ensure_parent_dir_for_file(path);
     std::ofstream out(path);
+    out.exceptions(std::ios::failbit | std::ios::badbit);
     out << "{\"displayTimeUnit\":\"ns\",\"traceEvents\":[\n";
     bool first = true;
     auto emit = [&](const std::string& json_obj) {
@@ -624,6 +637,7 @@ class HostSession {
         const std::string summary_path = strip_json_suffix(path) + "_summary.json";
         ensure_parent_dir_for_file(summary_path);
         std::ofstream sout(summary_path);
+        sout.exceptions(std::ios::failbit | std::ios::badbit);
         sout << "{\n";
         sout << "  \"trace\": \"" << json_escape(path) << "\",\n";
         sout << "  \"displayTimeUnit\": \"ns\",\n";
@@ -813,6 +827,7 @@ class HostSession {
         }
 
         sout << "}\n";
+        sout.close();
         std::printf("intra_kernel_profiler::trace: summary -> %s\n", summary_path.c_str());
 
         if (opt.emit_block_region_distributions) {
@@ -883,6 +898,7 @@ class HostSession {
 
             const std::string bpath = dir + "/block_" + std::to_string(b) + ".json";
             std::ofstream bout(bpath);
+            bout.exceptions(std::ios::failbit | std::ios::badbit);
             bout << "{\n";
             bout << "  \"trace\": \"" << json_escape(path) << "\",\n";
             bout << "  \"block\": " << b << ",\n";
@@ -934,10 +950,12 @@ class HostSession {
             }
 
             bout << "\n  ]\n}\n";
+            bout.close();
           }
 
           const std::string ipath = dir + "/index.json";
           std::ofstream iout(ipath);
+          iout.exceptions(std::ios::failbit | std::ios::badbit);
           iout << "{\n";
           iout << "  \"trace\": \"" << json_escape(path) << "\",\n";
           iout << "  \"dir\": \"" << json_escape(dir) << "\",\n";
@@ -952,6 +970,7 @@ class HostSession {
             if (i + 1 != blocks_list.size()) iout << ", ";
           }
           iout << "]\n}\n";
+          iout.close();
 
           std::printf("intra_kernel_profiler::trace: block-region dists -> %s\n", dir.c_str());
         }
@@ -1007,6 +1026,7 @@ class HostSession {
     }
 
     out << "\n]}\n";
+    out.close();
     std::printf("intra_kernel_profiler::trace: %zu events -> %s\n", ordered.size(), path.c_str());
   }
 
