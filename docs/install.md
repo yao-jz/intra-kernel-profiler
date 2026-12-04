@@ -181,7 +181,7 @@ make -C tools/cupti_region_profiler \
 | PC Sampling (`ikp_cupti_pcsamp.so`) | Yes | No |
 | SASS Metrics (`ikp_cupti_sassmetrics.so`) | Yes | Yes |
 | InstructionExecution (`ikp_cupti_instrexec.so`) | Yes | Yes |
-| PM Sampling (`ikp_cupti_pmsamp.so`) | CUDA 12.6+ only | CUDA 12.6+ only |
+| PM Sampling (`ikp_cupti_pmsamp.so`) | sm_75+ with CUDA 12.6+ (time trigger: GA10x+) | CUDA 12.6+ (tested on H200) |
 
 > **HPC cluster note:** PC sampling requires unrestricted profiling permissions.
 > On managed clusters it may return empty results.  SASS metrics generally

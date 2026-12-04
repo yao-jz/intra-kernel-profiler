@@ -598,13 +598,18 @@ IKP_CUPTI_INSTREXEC_KERNEL_REGEX=your_kernel \
 
 #### 3.4 PM Sampling (Hopper+)
 
-Performance monitor sampling for CUDA 12.6+ on Hopper and newer.
+Device-wide performance-monitor counters (SM activity, IPC, tensor/FMA pipes, DRAM, L2)
+sampled every N ns while a kernel runs (CUDA 12.6+ CUPTI). Gives the kernel's utilization over
+time; with an IKP trace of the same launch, per-region attribution.
 
 ```bash
 CUDA_INJECTION64_PATH=tools/cupti_region_profiler/ikp_cupti_pmsamp.so \
-IKP_CUPTI_PMSAMP_OUT=./pmsamp_raw.json \
+IKP_CUPTI_PMSAMP_OUT=./pmsamp_raw.json IKP_CUPTI_PMSAMP_KERNEL_REGEX=your_kernel \
 ./your_kernel
+python3 scripts/ikp_pmsamp_summarize.py pmsamp_raw.json --buckets 20 [--ikp-trace trace.json]
 ```
+
+See [`docs/cupti_guide.md`](docs/cupti_guide.md) for modes, knobs and limits.
 
 ### NVBit + CUPTI Join
 

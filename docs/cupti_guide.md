@@ -23,7 +23,7 @@ Your CUDA App                Injection Library (.so)              Output
 | **PC Sampling** | `ikp_cupti_pcsamp.so` | Per-PC sample counts + stall reasons | `pcsampling_raw.json` |
 | **SASS Metrics** | `ikp_cupti_sassmetrics.so` | Per-PC hardware counters (instruction exec, threads, etc.) | `sassmetrics_raw.json` |
 | **InstructionExecution** | `ikp_cupti_instrexec.so` | Per-PC thread counts + predication | `instrexec_raw.json` |
-| **PM Sampling** | `ikp_cupti_pmsamp.so` | Performance monitor sampling (CUDA 12.6+) | `pmsamp_raw.json` |
+| **PM Sampling** | `ikp_cupti_pmsamp.so` | Device-wide counter time series per kernel (CUDA 12.6+) | `pmsamp_raw.<pid>.json` |
 
 **Key advantage over `ncu`**: these collectors run as *injection libraries* — no replay,
 no serialization, no `ncu` CLI overhead. Your application runs at (near) native speed.
@@ -574,47 +574,233 @@ effective_ratio     = notPredOffThreadsExecuted / (executed × 32)
 
 ## Collector 4: PM Sampling (`ikp_cupti_pmsamp.so`)
 
-PM sampling provides low-overhead performance monitor counter sampling. On Hopper
-(sm_90a) and later architectures, PM sampling replaces the traditional PC sampling
-mechanism — it is the mechanism `ncu --set full` uses internally for stall-reason
-and warp scheduling analysis.
+PM sampling periodically snapshots **device-wide performance-monitor counters** (SM activity,
+IPC, tensor/FMA pipe utilization, DRAM and L2 throughput, ...) into a hardware buffer. Each
+sample covers an interval `[start_ns, end_ns]` and holds one value per metric for that interval,
+so the result is a **time series of the whole GPU while your kernel runs**: you can see phases
+(memory-bound prologue, compute-bound main loop, tail), not only kernel averages. It is not per
+PC and not per SM; use SASS metrics / PC sampling for that, and the IKP trace macros for
+per-warp region timing (the summarizer can overlay both, see below).
 
-> **Current status:** The collector is a **stub** — it outputs a `"not_supported"`
-> JSON. The CUPTI PM sampling API (`cupti_pmsampling.h`) is available starting from
-> CUDA 12.6, but implementing a full collector requires the NVIDIA Profiler Host
-> library for metric config image creation and counter data decoding. This is planned
-> for a future release.
->
-> **Workaround for Hopper stall analysis:** Use `ncu --set full` which collects
-> PM sampling data internally, or use SASS metrics (`ikp_cupti_sassmetrics.so`) for
-> per-PC instruction counts, which works on all architectures.
+Requirements: CUPTI with `cupti_pmsampling.h` / `cupti_profiler_host.h` (CUDA 12.6+; tested with
+CUDA 13.2, CUPTI API 130201), a Turing or newer GPU (the `gpu_time` trigger needs GA10x or newer,
+not GA100), and permission to use profiling counters (`CUPTI_ERROR_INSUFFICIENT_PRIVILEGES`
+otherwise; the collector then writes an empty result with a warning and the app keeps running).
+
+### Windowing modes
+
+| Mode | `IKP_CUPTI_PMSAMP_MODE` | How it works | Use it for |
+|------|-------------------------|--------------|------------|
+| **kernel** (default) | `kernel` | For each selected launch: `cuCtxSynchronize`, start sampling, launch, `cuCtxSynchronize`, stop, decode. A capture's samples belong to exactly one launch (or one `cuGraphLaunch`). | Clean per-kernel time series, short kernels, small intervals |
+| **process** | `process` | Start sampling at the first launch, keep it running until exit; a decode thread drains the hardware buffer every `IKP_CUPTI_PMSAMP_DECODE_MS`. Afterwards each selected kernel activity record becomes a capture with the samples overlapping `[start - margin, end + margin]`. | Whole-application timelines, many kernels, no serialization |
+
+Kernel mode serializes the captured launches (and blocks other threads' launches while a window
+is open), so kernel *durations* are unaffected but the application runs slower: every captured
+launch pays the host-side decode (see Limits). Use `IKP_CUPTI_PMSAMP_SKIP` /
+`IKP_CUPTI_PMSAMP_MAX_CAPTURES` to capture only a few warmed-up launches. Process mode adds no
+synchronization, but its sustainable sample rate is bounded by the host decode speed.
+
+Kernel start/end times come from CUPTI kernel activity records (`CONCURRENT_KERNEL`), joined to
+captures by correlation id. Grid/block/shared memory come from the launch callback.
 
 ### Run
 
 ```bash
-CUDA_INJECTION64_PATH=../../tools/cupti_region_profiler/ikp_cupti_pmsamp.so \
-IKP_CUPTI_PMSAMP_OUT=./pmsamp_raw.json \
-./minimal_cupti_target
-```
+# One kernel, default metrics, 1 us interval, skip 3 warm-up launches, capture 2
+CUDA_INJECTION64_PATH=tools/cupti_region_profiler/ikp_cupti_pmsamp.so \
+IKP_CUPTI_PMSAMP_OUT=./pmsamp.json \
+IKP_CUPTI_PMSAMP_KERNEL_REGEX=my_kernel IKP_CUPTI_PMSAMP_SKIP=3 IKP_CUPTI_PMSAMP_MAX_CAPTURES=2 \
+./your_app
+python3 scripts/ikp_pmsamp_summarize.py pmsamp.json --buckets 20
 
-### Output (stub)
+# Short kernel: few metrics allow a 100 ns interval
+IKP_CUPTI_PMSAMP_METRICS=dram__throughput.avg.pct_of_peak_sustained_elapsed,sm__cycles_active.avg.pct_of_peak_sustained_elapsed \
+IKP_CUPTI_PMSAMP_INTERVAL=100 ...
 
-```json
-{
-  "tool": "ikp_cupti_pmsamp",
-  "version": 1,
-  "pid": 214283,
-  "timestamp_ns": 1770842784959692972,
-  "not_supported": true,
-  "reason": "CUDA 12.4 does not provide cupti_pmsampling.h; upgrade to 12.6+"
-}
+# Whole process timeline (100 us default interval)
+IKP_CUPTI_PMSAMP_MODE=process IKP_CUPTI_PMSAMP_DUMP_ALL=1 ...
+
+# What can be sampled on this GPU (also checks the requested set fits one pass)
+CUDA_INJECTION64_PATH=.../ikp_cupti_pmsamp.so IKP_CUPTI_PMSAMP_LIST=1 IKP_CUPTI_PMSAMP_OUT=list.json ./your_app
 ```
 
 ### Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `IKP_CUPTI_PMSAMP_OUT` | `pmsamp_raw.{pid}.json` | Output path |
+| `IKP_CUPTI_PMSAMP_OUT` | `pmsamp_raw.<pid>.json` | Output path |
+| `IKP_CUPTI_PMSAMP_MODE` | `kernel` | `kernel` (per-launch windows) or `process` (continuous) |
+| `IKP_CUPTI_PMSAMP_METRICS` | 12 Hopper metrics (below) | Comma list of metric names with rollups (e.g. `dram__throughput.avg.pct_of_peak_sustained_elapsed`). Metrics that are unknown or would need a second pass are dropped (listed in `dropped_metrics` and `warnings`). |
+| `IKP_CUPTI_PMSAMP_LIST` | `0` | `1`: print/write the base metrics available for PM sampling, the chip's single-pass sets (`TriageCompute` on GH100) and which requested metrics fit one pass; no collection |
+| `IKP_CUPTI_PMSAMP_TRIGGER` | `time` | `time` (interval in ns of GPU time) or `sysclk` (interval in sys-clock cycles) |
+| `IKP_CUPTI_PMSAMP_INTERVAL` | `1000` (kernel) / `100000` (process) | Sampling interval (ns or cycles); sysclk defaults are 2x |
+| `IKP_CUPTI_PMSAMP_KERNEL_REGEX` | all | `std::regex` search on the kernel name (mangled in kernel mode, as in the launch callback) |
+| `IKP_CUPTI_PMSAMP_SKIP` | `0` | Skip the first N selected launches (kernel mode) / kernel records (process mode) |
+| `IKP_CUPTI_PMSAMP_MAX_CAPTURES` | `64` | Stop capturing after N captures |
+| `IKP_CUPTI_PMSAMP_GRAPHS` | `1` without regex, `0` with regex | Kernel mode: window each `cuGraphLaunch` (all kernels of the graph form one capture) |
+| `IKP_CUPTI_PMSAMP_SYNC` | `1` | Kernel mode: synchronize the context before starting a window (no foreign work in the window) |
+| `IKP_CUPTI_PMSAMP_HW_BUFFER_BYTES` | `536870912` | Hardware (device-side) buffer size |
+| `IKP_CUPTI_PMSAMP_COUNTER_DATA_MB` | `512` | Host memory budget for the decode image; samples per decode pass = budget / bytes-per-sample (kernel mode: the max samples per window) |
+| `IKP_CUPTI_PMSAMP_COUNTER_DATA_SAMPLES` | derived | Explicit samples per decode pass (overrides the budget) |
+| `IKP_CUPTI_PMSAMP_MAX_SAMPLES` | `2000000` | Cap on samples kept in memory/output (later samples dropped with a warning) |
+| `IKP_CUPTI_PMSAMP_DECODE_MS` | `5` | Process mode: decode-thread period |
+| `IKP_CUPTI_PMSAMP_DECODE_DURING_KERNEL` | `0` | Kernel mode: also decode while a window is open (only useful for long kernels with cheap metric sets) |
+| `IKP_CUPTI_PMSAMP_APPEND` | `oldest` | Hardware buffer when full: `oldest` (keep the beginning; CUPTI reports an error, the window loses its samples, the sampler is recreated) or `latest` (overwrite; keeps the end) |
+| `IKP_CUPTI_PMSAMP_MARGIN_NS` | `2 x interval` | Process mode: samples within this margin around a kernel are attached to it |
+| `IKP_CUPTI_PMSAMP_DUMP_ALL` | `0` | Also write every sample (`timeline`) and every kernel record (`all_kernels`) |
+| `IKP_CUPTI_PMSAMP_CLOCK_CALIB` | `1` | Launch a 1-thread probe kernel to calibrate `%globaltimer` against CUPTI time (see Clocks) |
+| `IKP_CUPTI_PMSAMP_EXIT_TIMEOUT_MS` | `10000` | Deadline for stopping/draining the sampler at exit; on timeout the output is written with the samples decoded so far |
+| `IKP_CUPTI_PMSAMP_DISABLE_AT_EXIT` | `0` | Call `cuptiPmSamplingDisable` at exit (off: it hung in PyTorch processes and corrupted the heap with Triton on CUDA 13.2) |
+| `IKP_CUPTI_PMSAMP_VERBOSE` | `0` | Log setup and finalize steps to stderr |
+| `IKP_CUPTI_PMSAMP_ENABLE` | `1` | `0` disables the collector |
+
+### Default Metrics (GH100 / H100 / H200)
+
+All twelve fit one PM-sampling pass on GH100 (verified with config creation; `IKP_CUPTI_PMSAMP_LIST=1`):
+
+| Metric | Summarizer label | Meaning |
+|--------|------------------|---------|
+| `sm__cycles_active.avg.pct_of_peak_sustained_elapsed` | `sm_act%` | SMs busy (any resident warp) |
+| `sm__inst_executed_realtime.avg.per_cycle_active` | `ipc` | Warp instructions per active cycle per SM (max 4) |
+| `sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed` | `tensor%` | Tensor pipe (HMMA/GMMA) utilization |
+| `dram__throughput.avg.pct_of_peak_sustained_elapsed` | `dram%` | DRAM bandwidth utilization |
+| `dram__read_throughput.avg.pct_of_peak_sustained_elapsed` | `dram_rd%` | DRAM read |
+| `dram__write_throughput.avg.pct_of_peak_sustained_elapsed` | `dram_wr%` | DRAM write |
+| `lts__throughput_realtime.avg.pct_of_peak_sustained_elapsed` | `l2%` | L2 throughput |
+| `lts__t_sector_throughput_realtime.avg.pct_of_peak_sustained_elapsed` | `l2_sect%` | L2 sector throughput |
+| `lts__average_t_sector_hit_rate_realtime.pct` | `l2_hit%` | L2 hit rate (coarse: 0/50/100 per slice at short intervals) |
+| `sm__warps_active_realtime.avg.pct_of_peak_sustained_active` | `warps%` | Achieved occupancy |
+| `sm__inst_executed_pipe_fmaheavy_realtime.avg.pct_of_peak_sustained_active` | `fmaH%` | FMA (heavy) pipe utilization |
+| `sm__inst_executed_pipe_alu_realtime.avg.pct_of_peak_sustained_active` | `alu%` | ALU pipe utilization |
+
+Not usable for PM sampling on GH100 (rejected by config creation): `sm__throughput` (19 passes),
+`lts__throughput` (4 passes; use `lts__throughput_realtime`), `smsp__inst_executed_realtime.*`,
+`sm__pipe_tensor_op_gmma_cycles_active_realtime.*`. Prefer `*_realtime` counters; the
+`TriageCompute` single-pass set from `IKP_CUPTI_PMSAMP_LIST=1` lists what Nsight samples together.
+`sm__pipe_shared_cycles_active_realtime` duplicates `tensor%` on Hopper (shared FP16/tensor pipe).
+
+### Output Format (`pmsamp_raw.json`)
+
+```json
+{
+  "tool": "ikp_cupti_pmsamp", "version": 1, "pid": 868611, "timestamp_ns": 1796411843645318263,
+  "chip": "GH100", "devices": [0], "mode": "kernel",
+  "trigger": "gpu_time", "interval": 1000, "interval_unit": "ns", "append_mode": "keep_oldest",
+  "hw_buffer_bytes": 536870912, "counter_data_samples": 10028,
+  "kernel_regex": "fma", "sync_before": true, "margin_ns": 2000,
+  "metrics": ["sm__cycles_active.avg.pct_of_peak_sustained_elapsed", "..."],
+  "dropped_metrics": [],
+  "kernel_timestamps": "cupti_activity",
+  "clock": {
+    "pm_samples_and_kernels": "cupti_time",
+    "calibrations": [{"cupti_start_ns": 1796410100613848862, "cupti_end_ns": 1796410100613849630,
+                      "globaltimer_first": 1796410087775122880, "globaltimer_last": 1796410087775122880,
+                      "offset_lo_ns": 12838725982, "offset_hi_ns": 12838726750}],
+    "globaltimer_to_cupti_offset_ns": 12838726366, "offset_uncertainty_ns": 384, "offset_spread_ns": 1304
+  },
+  "stats": {"samples_total": 22002, "samples_dropped": 0, "hw_overflow_events": 0, "decode_passes": 3,
+            "decode_errors": 0, "sampler_resets": 0, "decode_host_ms": 851.5, "eval_host_ms": 773.8,
+            "counter_data_bytes_per_sample": 53532, "counter_data_full_passes": 0,
+            "anomalous_samples_dropped": 3, "kernel_activity_records": 9, "captures": 3, "...": 0},
+  "captures": [{
+    "capture_id": 1, "kernel": "_Z10fma_kernelPffiP6Stamps", "api": "cuLaunchKernel", "is_graph": false,
+    "correlation_id": 7, "device": 0,
+    "launch": {"grid": [528,1,1], "block": [256,1,1], "shared_mem_bytes": 0, "stream": 0},
+    "window_start_ns": 1796410101236551000, "window_end_ns": 1796410101901667000,
+    "kernel_start_ns": 1796410101302812000, "kernel_end_ns": 1796410101309898000,
+    "globaltimer_to_cupti_offset_ns": 12838726102,
+    "hw_overflow": 0, "counter_data_full": false, "start_call_ns": 480000, "stop_call_ns": 529300000,
+    "kernels": [{"name": "...", "correlation_id": 7, "start_ns": 0, "end_ns": 0, "grid": [528,1,1], "block": [256,1,1],
+                 "static_smem": 0, "dynamic_smem": 0, "registers": 32, "device_id": 0, "stream_id": 7}],
+    "samples": [{"start_ns": 1796410101302811232, "end_ns": 1796410101302812224,
+                 "values": {"sm__cycles_active.avg.pct_of_peak_sustained_elapsed": 99.98, "...": 0}}]
+  }],
+  "warnings": []
+}
+```
+
+- `kernel_start_ns`/`kernel_end_ns`: min/max over `kernels[]` (CUPTI activity); a graph capture
+  lists every kernel of the graph launch (`graph_id`, `graph_node_id`).
+- `samples` (kernel mode): every sample of the window, including idle time before/after the
+  kernel; filter by the kernel window (the summarizer does). Samples are non-overlapping and
+  contiguous.
+- `window_*` are host-side CUPTI timestamps around start/stop; `start_call_ns`/`stop_call_ns` are
+  the host time spent starting and stopping+decoding.
+- `hw_overflow` > 0: the hardware buffer overflowed in this window (samples lost);
+  `counter_data_full`: the window had more samples than the decode image holds.
+
+### Clocks: PM samples, CUPTI kernel records and `%globaltimer`
+
+Measured on H200 (driver 615.71, CUDA 13.2) with a kernel that stores `%globaltimer` at its
+start/phase switch/end:
+
+- **PM sample timestamps and CUPTI kernel activity timestamps are on the same clock** ("CUPTI
+  time": GPU timestamps converted by CUPTI to its CPU-normalized base). The SM-active edge of the
+  samples matches the activity start/end to within one sample (< 1 us at a 1 us interval).
+- **CUPTI time is not raw `%globaltimer`**: `cupti = globaltimer + X`, with X between 4.07 s and
+  12.8 s in different runs (per process), so IKP traces cannot be compared with PM samples
+  directly.
+- The collector therefore launches a 1-thread probe kernel (from PTX) that reads `%globaltimer`
+  at its first and last instruction; its activity record bounds X to
+  `[start - gt_first, end - gt_last]`, a ~0.7 us wide interval (reported as
+  `offset_uncertainty_ns` ~ 340 ns). X drifts by about 1 us per second of run time, so the
+  collector probes at setup, after every kernel-mode window (first 256) and at exit, and writes a
+  time-interpolated `globaltimer_to_cupti_offset_ns` per capture.
+- `%globaltimer` resolution on H200 is 32 ns (same with and without the collector); PM sample
+  timestamps are quantized to 32 ns as well.
+- `HostSession::write_trace` now records `otherData.ikp_base_globaltimer`, so
+  `ikp_pmsamp_summarize.py --ikp-trace` can convert trace times to CUPTI time:
+  `cupti = base + ts/scale + X`.
+
+### Summarizer: `scripts/ikp_pmsamp_summarize.py`
+
+```bash
+python3 scripts/ikp_pmsamp_summarize.py pmsamp.json [--capture N] [--kernel REGEX] [--buckets 16] \
+    [--series-metrics dram%,tensor%] [--ikp-trace trace.json] [--align auto|clock|kernel-start|none] [--json out.json]
+```
+
+Per capture: kernel duration, number of samples overlapping / fully inside the kernel, per-metric
+mean / max / time-weighted average over the kernel window (weights = overlap with the kernel),
+and a bucketed time series. With `--ikp-trace` it places the IKP trace on the CUPTI clock (probe
+calibration; `--align kernel-start` aligns the first trace event to the kernel start when no
+calibration exists) and prints, per IKP region, the metrics weighted by how much warp time that
+region spends in each sample, plus a per-sample view with the dominant region.
+
+### Limits Measured on H200 (GH100, 132 SMs)
+
+| Item | Result |
+|------|--------|
+| Accepted interval (`gpu_time`) | 1 ns rejected (`cuptiPmSamplingSetConfig`: `CUPTI_ERROR_UNKNOWN`); 10 ns accepted and honored (110k samples in a 1.08 ms kernel, 1 metric); timestamps are 32 ns-quantized, so <= 32 ns intervals are not resolvable. Default 12 metrics at 100 ns: 9.2k samples in a 1.08 ms kernel |
+| Decode image per sample (host) | 4.7 KB (1 DRAM metric), 16.3 KB (3 metrics), 53.5 KB (default 12) |
+| Host decode + evaluate cost | ~70 us/sample (12 metrics), ~7 us/sample (1 metric). Kernel mode: a 1 ms kernel at 1 us costs ~0.23 s of host time per captured launch |
+| Hardware buffer (512 MB) | holds >= 7.4k samples with 12 metrics and >= 56.7k with 1 metric (no overflow); a 3.5 s kernel at 1 us (3.5M samples) or 1 metric at 10 us (353k samples) overflows |
+| Overflow behaviour | `oldest`: `cuptiPmSamplingDecodeData` returns `CUPTI_ERROR_OUT_OF_MEMORY`, the window keeps no samples, a warning is written and the sampler is recreated (next windows work). `latest`: no error, the last image-full of samples is kept |
+| Sustainable process-mode rate | ~1 / host cost per sample: default 12 metrics at 100 us works; 10 us lags (image full warnings), 1 us overflows |
+| Kernel-duration overhead | none measurable (in-kernel `%globaltimer` duration: copy 1.0837 -> 1.0838 ms, fma 7.078 -> 7.082 ms, phase 2.500 -> 2.491 ms in kernel mode; process mode at 100 us / 10 us: unchanged). Wall time per captured launch is dominated by decode (above) |
+| Very short kernels | A memory-bound decode kernel (6.5-6.9 us), default 12 metrics: 59-62 samples fully inside at 100 ns, 31-33 at 200 ns, 11-13 at 500 ns, 5-6 at 1 us. At 100-200 ns a 4-bucket series shows the read -> compute -> write progression; usable for coarse phase shape, values per sample are noisy |
+
+### Caveats
+
+- PM counters are device-wide: anything else running on the GPU (other processes, other
+  streams) is included. Kernel mode synchronizes the context before each window to exclude your
+  own earlier work; it cannot exclude other processes.
+- Values at very short intervals are noisy and can exceed 100% (e.g. `dram%` up to ~113% at
+  100 ns) because counters are sampled per unit with small denominators. `l2_hit%` is coarse.
+- The first sample after each start spans the whole idle time since the previous stop and is
+  dropped (`anomalous_samples_dropped`).
+- CUDA graphs: kernel mode windows `cuGraphLaunch` (one capture with all graph kernels). Launches
+  into a capturing stream are skipped (they only record graph nodes). Synchronization during
+  *global*-mode capture on another stream would invalidate that capture: capture graphs before
+  profiling or use process mode.
+- Process mode starts the sampler on the device of the first launch only.
+- Process mode + CUDA graphs: `cuptiPmSamplingStop` at exit hung reproducibly on CUDA 13.2
+  (kernel mode with graphs is fine). The collector gives up after
+  `IKP_CUPTI_PMSAMP_EXIT_TIMEOUT_MS` and writes what the decode thread already decoded (the last
+  <= `IKP_CUPTI_PMSAMP_DECODE_MS` of samples are lost).
+- `IKP_CUPTI_PMSAMP_KERNEL_REGEX` matches mangled names in kernel mode and the activity names
+  (also mangled) in process mode.
+- Do not combine with another CUPTI profiler in the same process (Nsight, CUPTI-based timers, the
+  other IKP collectors): PM sampling and the activity callbacks are process-wide.
 
 ---
 
@@ -657,7 +843,9 @@ IKP_CUPTI_INSTREXEC_KERNEL_REGEX=cupti_target_kernel \
 # 4) PM sampling (CUDA 12.6+ only)
 CUDA_INJECTION64_PATH=../../tools/cupti_region_profiler/ikp_cupti_pmsamp.so \
 IKP_CUPTI_PMSAMP_OUT=./pmsamp_raw.json \
+IKP_CUPTI_PMSAMP_KERNEL_REGEX=cupti_target_kernel IKP_CUPTI_PMSAMP_MAX_CAPTURES=4 \
 ./minimal_cupti_target --iters=20 --inner=4096
+python3 ../../scripts/ikp_pmsamp_summarize.py pmsamp_raw.json
 ```
 
 ---
@@ -812,6 +1000,7 @@ Region 0 has `active_ratio=0.845` due to marker setup/teardown overhead; Region 
 | "How many threads are predicated off?" | **InstructionExecution** — exact pred-on/off counts |
 | "What's the instruction mix per region?" | **NVBit** `instmix` mode (see [`nvbit_guide.md`](nvbit_guide.md)) |
 | "End-to-end region analysis?" | **NVBit pcmap** + **SASS Metrics** join |
+| "How do DRAM / tensor / SM utilization change over the kernel's lifetime?" | **PM Sampling** (+ `--ikp-trace` overlay for per-region attribution) |
 
 ---
 
@@ -840,8 +1029,8 @@ If the output JSON has `"pc_records": []`, check:
    The CUPTI PC sampling API configures without errors and retrieves the stall reason
    table, but the hardware never produces PC-level sample records. This is confirmed by
    `ncu --query-metrics | grep pcsamp` returning zero results on sm_90a.
-   Hopper uses **PM sampling** instead (see below). For stall-reason analysis on
-   Hopper, use `ncu --set full` which collects via PM sampling internally.
+   For stall-reason analysis on Hopper, use `ncu --set full`. (PM sampling gives device-wide
+   counter time series, not per-PC stall reasons.)
 2. **Privileges**: See above
 3. **Kernel regex**: Verify your regex matches the (mangled) kernel name. Set
    `IKP_CUPTI_PCSAMP_VERBOSE=3` to see which kernels were detected.
@@ -856,7 +1045,7 @@ If the output JSON has `"pc_records": []`, check:
 | Turing | sm_75 | Supported | Full per-PC stall reason breakdown |
 | Ampere | sm_80, sm_86 | Supported | Full per-PC stall reason breakdown |
 | Ada Lovelace | sm_89 | Supported | Full per-PC stall reason breakdown |
-| Hopper | sm_90, sm_90a | **Not supported** | Use PM sampling or `ncu --set full` |
+| Hopper | sm_90, sm_90a | **Not supported** | Use `ncu --set full`; PM sampling for counter time series |
 
 On Hopper (GH200, H100), the stall reason table is retrievable but sample data
 collection yields zero PC records regardless of buffer sizes or collection mode.
