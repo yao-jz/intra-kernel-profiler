@@ -440,71 +440,52 @@ extern "C" __device__ __noinline__ void ikp_nvbit_mem_pattern(int pred, int pred
       }
     }
   } else if (mem_space == 2) { // shared
-    uint32_t bank_count[32];
-    uint32_t bank_unique[32];
-    uint64_t bank_addrs[32][32];
-    #pragma unroll
-    for (int b = 0; b < 32; ++b) {
-      bank_count[b] = 0;
-      bank_unique[b] = 0;
-    }
-
+    // Banks are 4 bytes wide. A warp access is served in phases of 128 bytes of requests: all lanes up to
+    // 4 bytes, 16 lanes for 8 bytes, 8 lanes for 16 bytes. The conflict degree of a phase is the number of
+    // distinct words that its busiest bank serves; the same word for several lanes is a broadcast.
+    const uint32_t bytes = access_bytes < 4u ? 4u : access_bytes;
+    const int lanes_per_phase = bytes >= 8u ? static_cast<int>(128u / bytes) : 32;
     uint64_t min_addr = 0;
     uint64_t max_addr = 0;
     bool init = false;
-    if (access_bytes <= 4) {
-      for (int lane = 0; lane < 32; ++lane) {
-        if ((exec_mask & (1u << lane)) == 0) continue;
-        uint64_t a = addrs[lane];
-        if (!init) { min_addr = max_addr = a; init = true; }
-        if (a < min_addr) min_addr = a;
-        if (a > max_addr) max_addr = a;
-        uint32_t bank = static_cast<uint32_t>((a >> 2) & 31u);
-        bank_count[bank]++;
-        if (bank_count[bank] == 1) bank_unique[bank] = 1;
-        else {
-          bool seen = false;
-          for (int lane2 = 0; lane2 < lane; ++lane2) {
-            if ((exec_mask & (1u << lane2)) == 0) continue;
-            uint64_t a2 = addrs[lane2];
-            uint32_t b2 = static_cast<uint32_t>((a2 >> 2) & 31u);
-            if (b2 == bank && a2 == a) { seen = true; break; }
-          }
-          if (!seen) bank_unique[bank]++;
-        }
+    uint32_t max_conflict = 1;
+    uint32_t broadcast_banks = 0;
+    for (int phase = 0; phase < 32; phase += lanes_per_phase) {
+      uint64_t words[32];
+      uint32_t n_words = 0;
+      uint32_t requests[32];
+      uint32_t unique[32];
+      #pragma unroll
+      for (int b = 0; b < 32; ++b) {
+        requests[b] = 0;
+        unique[b] = 0;
       }
-    } else {
-      for (int lane = 0; lane < 32; ++lane) {
+      for (int lane = phase; lane < phase + lanes_per_phase; ++lane) {
         if ((exec_mask & (1u << lane)) == 0) continue;
         uint64_t base = addrs[lane];
         uint64_t end = base + static_cast<uint64_t>(access_bytes - 1u);
         if (!init) { min_addr = base; max_addr = end; init = true; }
         if (base < min_addr) min_addr = base;
         if (end > max_addr) max_addr = end;
-        for (uint64_t off = 0; off < access_bytes; off += 4u) {
-          uint64_t a = base + off;
-          uint32_t bank = static_cast<uint32_t>((a >> 2) & 31u);
-          bank_count[bank]++;
+        for (uint32_t off = 0; off < bytes; off += 4u) {
+          uint64_t word = (base + off) >> 2;
+          uint32_t bank = static_cast<uint32_t>(word & 31u);
+          requests[bank]++;
           bool seen = false;
-          for (uint32_t j = 0; j < bank_unique[bank]; ++j) {
-            if (bank_addrs[bank][j] == a) { seen = true; break; }
-          }
-          if (!seen && bank_unique[bank] < 32) {
-            bank_addrs[bank][bank_unique[bank]++] = a;
+          for (uint32_t j = 0; j < n_words; ++j) seen |= (words[j] == word);
+          if (!seen && n_words < 32) {
+            words[n_words++] = word;
+            unique[bank]++;
           }
         }
+      }
+      for (int b = 0; b < 32; ++b) {
+        if (requests[b] > 1 && unique[b] == 1) broadcast_banks++;
+        if (unique[b] > max_conflict) max_conflict = unique[b];
       }
     }
 
     if (!init) return;
-    uint32_t max_conflict = 1;
-    uint32_t broadcast_banks = 0;
-    for (int b = 0; b < 32; ++b) {
-      if (bank_count[b] > 1 && bank_unique[b] == 1) {
-        broadcast_banks++;
-      }
-      if (bank_unique[b] > max_conflict) max_conflict = bank_unique[b];
-    }
     if (params->d_smem_bank_hist && max_conflict <= 32) {
       atomicAdd(reinterpret_cast<unsigned long long*>(
                     &params->d_smem_bank_hist[region * kSmemBankHistBins + max_conflict]),
