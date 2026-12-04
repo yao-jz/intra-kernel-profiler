@@ -379,16 +379,12 @@ static void CUPTIAPI callback_handler(void* userdata, CUpti_CallbackDomain domai
       case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz:
         g_invocations.handle_kernel_launch(info, cbid);
         break;
-#if defined(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx)
       case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx:
         g_invocations.handle_kernel_launch(info, cbid);
         break;
-#endif
-#if defined(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz)
       case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz:
         g_invocations.handle_kernel_launch(info, cbid);
         break;
-#endif
       default:
         break;
     }
@@ -490,14 +486,10 @@ static void initialize() {
                                       CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel));
   (void)CUPTI_TRY(cuptiEnableCallback(1, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
                                       CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz));
-#if defined(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx)
   (void)CUPTI_TRY(cuptiEnableCallback(1, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
                                       CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx));
-#endif
-#if defined(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz)
   (void)CUPTI_TRY(cuptiEnableCallback(1, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
                                       CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz));
-#endif
   (void)CUPTI_TRY(cuptiEnableCallback(1, subscriber, CUPTI_CB_DOMAIN_RESOURCE,
                                       CUPTI_CBID_RESOURCE_MODULE_LOADED));
 }

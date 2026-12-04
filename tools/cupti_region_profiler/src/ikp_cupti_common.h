@@ -197,6 +197,17 @@ class InvocationTracker {
       inv.block_z = p->blockDimZ;
       inv.shared_mem_bytes = p->sharedMemBytes;
       inv.stream = (uint64_t)p->hStream;
+    } else if (cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx || cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz) {
+      // cuLaunchKernelEx (and its _ptsz twin) share the same params layout; used by Triton's launcher.
+      const auto* c = ((const cuLaunchKernelEx_params*)info->functionParams)->config;
+      inv.grid_x = c->gridDimX;
+      inv.grid_y = c->gridDimY;
+      inv.grid_z = c->gridDimZ;
+      inv.block_x = c->blockDimX;
+      inv.block_y = c->blockDimY;
+      inv.block_z = c->blockDimZ;
+      inv.shared_mem_bytes = c->sharedMemBytes;
+      inv.stream = (uint64_t)c->hStream;
     }
 
     std::lock_guard<std::mutex> lock(mutex_);

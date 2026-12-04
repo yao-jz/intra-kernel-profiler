@@ -219,7 +219,7 @@ scheduling (vs. stalled but still in the eligible pool).
 | `IKP_CUPTI_PCSAMP_WORKER_SLEEP_MS` | `0` | Worker thread sleep interval (ms; 0 = busy poll) |
 | `IKP_CUPTI_PCSAMP_DRAIN_RETRY_MS` | `0` | Retry interval for final drain (ms) |
 | `IKP_CUPTI_PCSAMP_DRAIN_RETRY_ITERS` | `0` | Max retries for final drain |
-| `IKP_CUPTI_PCSAMP_ENABLE_KERNEL_ACTIVITY` | auto | Track kernel activity records (auto-enabled when KERNEL_REGEX is set) |
+| `IKP_CUPTI_PCSAMP_ENABLE_KERNEL_ACTIVITY` | 0 | Track kernel activity records (helps graph launches, but its instrumentation perturbs the samples) |
 
 ---
 

@@ -96,7 +96,8 @@ struct ContextState {
   size_t num_stall_reasons = 0;
   uint32_t* stall_reason_index = nullptr;
   char** stall_reason_names = nullptr;
-  CUpti_PCSamplingData pc_data{};
+  CUpti_PCSamplingData pc_data{};   // SAMPLING_DATA_BUFFER: CUPTI fills it at range end and on disable
+  CUpti_PCSamplingData get_data{};  // passed to cuptiPCSamplingGetData, which must not overwrite pc_data
   size_t pc_data_capacity = 0;
   std::mutex drain_mu;
   std::atomic<bool> configured{false};
@@ -106,12 +107,13 @@ struct ContextState {
   std::atomic<uint64_t> last_drain_steady_ns{0};
 
   ~ContextState() {
-    if (pc_data.pPcData) {
+    for (CUpti_PCSamplingData* data : {&pc_data, &get_data}) {
+      if (!data->pPcData) continue;
       for (size_t i = 0; i < pc_data_capacity; ++i) {
-        free(pc_data.pPcData[i].stallReason);
+        free(data->pPcData[i].stallReason);
       }
-      free(pc_data.pPcData);
-      pc_data.pPcData = nullptr;
+      free(data->pPcData);
+      data->pPcData = nullptr;
     }
     if (stall_reason_names) {
       for (size_t i = 0; i < num_stall_reasons; ++i) {
@@ -128,6 +130,8 @@ struct ContextState {
 std::mutex g_mutex;
 std::unordered_map<CUcontext, std::shared_ptr<ContextState>> g_contexts;
 std::vector<PcRecord> g_pc_records;
+// CUPTI shares one functionName string among the PCs of a function, so free each string once, at exit.
+std::unordered_set<char*> g_function_names;
 std::vector<RangeRecord> g_ranges;
 std::vector<Invocation> g_invocations;
 std::vector<StallReasonEntry> g_stall_reason_table;
@@ -387,6 +391,18 @@ static const char* collection_mode_string() {
   return "invalid";
 }
 
+// Without profiling permission, enabling PC sampling makes CUPTI 12.x crash in the next kernel launch.
+static bool profiling_admin_only() {
+  std::ifstream params("/proc/driver/nvidia/params");
+  std::string line;
+  while (std::getline(params, line)) {
+    if (line == "RmProfilingAdminOnly: 1") return true;
+  }
+  return false;
+}
+
+static void finalize();
+
 static void init_config() {
   const char* enable = std::getenv("IKP_CUPTI_PCSAMP_ENABLE");
   if (enable && std::atoi(enable) == 0) {
@@ -406,6 +422,11 @@ static void init_config() {
     g_output_path = out;
   } else {
     g_output_path = "pcsampling_raw." + std::to_string((uint64_t)getpid()) + ".json";
+  }
+  std::atexit(finalize);  // writes the output, also when disabled below
+  if (geteuid() != 0 && profiling_admin_only()) {
+    die("profiling counters not permitted on this node (RmProfilingAdminOnly=1)");
+    return;
   }
 
   if (const char* mode = std::getenv("IKP_CUPTI_PCSAMP_COLLECTION_MODE")) {
@@ -472,13 +493,9 @@ static void init_config() {
   }
 
   // Kernel activity can help build invocations for paths that bypass driver API callbacks (e.g. graphs).
-  // Default: enable when a regex is set (so selection/join stays correct). Can be forced on/off.
+  // Off by default: its instrumentation perturbs the samples (~7% of them become non-user-kernel samples).
   const char* ka = std::getenv("IKP_CUPTI_PCSAMP_ENABLE_KERNEL_ACTIVITY");
-  if (ka && *ka) {
-    g_use_kernel_activity = (std::atoi(ka) != 0);
-  } else {
-    g_use_kernel_activity = g_has_kernel_regex;
-  }
+  g_use_kernel_activity = ka && *ka && std::atoi(ka) != 0;
   {
     uint64_t v = 0;
     const auto st = ikp_cupti::parse_uint64_env_strict("IKP_CUPTI_PCSAMP_ACTIVITY_BUFFER_BYTES", v, /*minv=*/4096,
@@ -582,33 +599,34 @@ static void store_stall_reason_table(CUcontext ctx, uint32_t context_uid, size_t
   g_stall_reason_tables[ctx] = std::move(table);
 }
 
-static void process_pc_sampling_data(ContextState* state) {
+static void process_pc_sampling_data(ContextState* state, CUpti_PCSamplingData& data) {
   if (!state) return;
-  if (state->pc_data.totalNumPcs == 0) return;
+  if (data.totalNumPcs == 0) return;
 
   RangeRecord range{};
   range.context_uid = state->context_uid;
-  range.range_id = state->pc_data.rangeId;
-  range.total_samples = state->pc_data.totalSamples;
-  range.dropped_samples = state->pc_data.droppedSamples;
-  range.non_user_samples = state->pc_data.nonUsrKernelsTotalSamples;
-  range.total_num_pcs = state->pc_data.totalNumPcs;
-  range.remaining_num_pcs = state->pc_data.remainingNumPcs;
-  range.hardware_buffer_full = state->pc_data.hardwareBufferFull;
+  range.range_id = data.rangeId;
+  range.total_samples = data.totalSamples;
+  range.dropped_samples = data.droppedSamples;
+  range.non_user_samples = data.nonUsrKernelsTotalSamples;
+  range.total_num_pcs = data.totalNumPcs;
+  range.remaining_num_pcs = data.remainingNumPcs;
+  range.hardware_buffer_full = data.hardwareBufferFull;
 
   std::vector<PcRecord> local_records;
-  local_records.reserve(state->pc_data.totalNumPcs);
-  for (size_t i = 0; i < state->pc_data.totalNumPcs; ++i) {
-    CUpti_PCSamplingPCData& pc = state->pc_data.pPcData[i];
+  std::vector<char*> function_names;
+  local_records.reserve(data.totalNumPcs);
+  for (size_t i = 0; i < data.totalNumPcs; ++i) {
+    CUpti_PCSamplingPCData& pc = data.pPcData[i];
     PcRecord rec;
     rec.cubin_crc = pc.cubinCrc;
     rec.pc_offset = pc.pcOffset;
     rec.function_index = pc.functionIndex;
     rec.correlation_id = pc.correlationId;
-    rec.range_id = state->pc_data.rangeId;
+    rec.range_id = data.rangeId;
     if (pc.functionName) {
       rec.function_name = pc.functionName;
-      free(pc.functionName);
+      function_names.push_back(pc.functionName);
       pc.functionName = nullptr;
     } else {
       rec.function_name.clear();
@@ -625,6 +643,7 @@ static void process_pc_sampling_data(ContextState* state) {
 
   {
     std::lock_guard<std::mutex> lock(g_mutex);
+    g_function_names.insert(function_names.begin(), function_names.end());
     g_ranges.push_back(range);
     for (auto& rec : local_records) {
       if (g_max_records && g_pc_records.size() >= g_max_records) {
@@ -637,6 +656,7 @@ static void process_pc_sampling_data(ContextState* state) {
       g_pc_records.push_back(std::move(rec));
     }
   }
+  data.totalNumPcs = 0;  // consumed; CUPTI sets it again when it writes the buffer
 }
 
 static void drain_pc_sampling(CUcontext ctx, ContextState* state, bool allow_destroying = false) {
@@ -646,24 +666,26 @@ static void drain_pc_sampling(CUcontext ctx, ContextState* state, bool allow_des
   if (!state->configured.load(std::memory_order_relaxed)) return;
   if (!g_enabled.load(std::memory_order_relaxed)) return;
   if (g_use_start_stop && state->range_active.load(std::memory_order_relaxed)) return;
+  process_pc_sampling_data(state, state->pc_data);
+  CUpti_PCSamplingData& data = state->get_data;
   CUpti_PCSamplingGetDataParams get_params = {};
   get_params.size = CUpti_PCSamplingGetDataParamsSize;
   get_params.ctx = ctx;
-  get_params.pcSamplingData = (void*)&state->pc_data;
+  get_params.pcSamplingData = (void*)&data;
 
   constexpr int kMaxIters = 64;
   const uint32_t extra_retries = g_drain_retry_iters;
   const uint32_t retry_sleep_ms = g_drain_retry_ms;
   for (int it = 0; it < kMaxIters; ++it) {
-    state->pc_data.collectNumPcs = state->pc_data_capacity;
+    data.collectNumPcs = state->pc_data_capacity;
 
     CUptiResult res = cuptiPCSamplingGetData(&get_params);
     logf(2,
          "drain: ctx_uid=%u it=%d res=%d totalSamples=%u dropped=%u totalNumPcs=%u remaining=%u hwFull=%u",
-         state->context_uid, it, (int)res, state->pc_data.totalSamples, state->pc_data.droppedSamples,
-         state->pc_data.totalNumPcs, state->pc_data.remainingNumPcs, (uint32_t)state->pc_data.hardwareBufferFull);
+         state->context_uid, it, (int)res, data.totalSamples, data.droppedSamples,
+         data.totalNumPcs, data.remainingNumPcs, (uint32_t)data.hardwareBufferFull);
     if (res != CUPTI_SUCCESS) {
-      if (state->pc_data.hardwareBufferFull) {
+      if (data.hardwareBufferFull) {
         {
           std::lock_guard<std::mutex> lock(g_mutex);
           g_warnings.emplace_back("hardware buffer full, increase HW buffer or sampling period");
@@ -675,7 +697,7 @@ static void drain_pc_sampling(CUcontext ctx, ContextState* state, bool allow_des
       }
     }
 
-    if (state->pc_data.totalNumPcs == 0) {
+    if (data.totalNumPcs == 0) {
       if (retry_sleep_ms && it < (int)extra_retries) {
         usleep((useconds_t)retry_sleep_ms * 1000u);
         continue;
@@ -683,9 +705,9 @@ static void drain_pc_sampling(CUcontext ctx, ContextState* state, bool allow_des
       break;
     }
 
-    process_pc_sampling_data(state);
+    process_pc_sampling_data(state, data);
 
-    if (state->pc_data.remainingNumPcs == 0) break;
+    if (data.remainingNumPcs == 0) break;
   }
 }
 
@@ -725,20 +747,22 @@ static bool configure_context(CUcontext ctx, ContextState* state) {
 
   store_stall_reason_table(ctx, state->context_uid, num_stall_reasons, state->stall_reason_index, state->stall_reason_names);
 
-  state->pc_data.size = sizeof(CUpti_PCSamplingData);
   state->pc_data_capacity = g_pc_buffer_records;
-  state->pc_data.collectNumPcs = state->pc_data_capacity;
-  state->pc_data.pPcData = (CUpti_PCSamplingPCData*)calloc(state->pc_data_capacity, sizeof(CUpti_PCSamplingPCData));
-  if (!state->pc_data.pPcData) {
-    die("pc sampling buffer alloc failed");
-    return false;
-  }
-  for (size_t i = 0; i < state->pc_data_capacity; ++i) {
-    state->pc_data.pPcData[i].stallReason =
-        (CUpti_PCSamplingStallReason*)calloc(num_stall_reasons, sizeof(CUpti_PCSamplingStallReason));
-    if (!state->pc_data.pPcData[i].stallReason) {
-      die("stall reason buffer alloc failed");
+  for (CUpti_PCSamplingData* data : {&state->pc_data, &state->get_data}) {
+    data->size = sizeof(CUpti_PCSamplingData);
+    data->collectNumPcs = state->pc_data_capacity;
+    data->pPcData = (CUpti_PCSamplingPCData*)calloc(state->pc_data_capacity, sizeof(CUpti_PCSamplingPCData));
+    if (!data->pPcData) {
+      die("pc sampling buffer alloc failed");
       return false;
+    }
+    for (size_t i = 0; i < state->pc_data_capacity; ++i) {
+      data->pPcData[i].stallReason =
+          (CUpti_PCSamplingStallReason*)calloc(num_stall_reasons, sizeof(CUpti_PCSamplingStallReason));
+      if (!data->pPcData[i].stallReason) {
+        die("stall reason buffer alloc failed");
+        return false;
+      }
     }
   }
 
@@ -937,6 +961,16 @@ static void handle_kernel_launch(const CUpti_CallbackData* info, CUpti_CallbackI
     inv.block_z = p->blockDimZ;
     inv.shared_mem_bytes = p->sharedMemBytes;
     inv.stream = (uint64_t)p->hStream;
+  } else if (cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx || cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz) {
+    const auto* c = ((const cuLaunchKernelEx_params*)info->functionParams)->config;
+    inv.grid_x = c->gridDimX;
+    inv.grid_y = c->gridDimY;
+    inv.grid_z = c->gridDimZ;
+    inv.block_x = c->blockDimX;
+    inv.block_y = c->blockDimY;
+    inv.block_z = c->blockDimZ;
+    inv.shared_mem_bytes = c->sharedMemBytes;
+    inv.stream = (uint64_t)c->hStream;
   }
 
   {
@@ -1145,12 +1179,14 @@ static void finalize() {
       (void)CUPTI_TRY(cuptiPCSamplingDisable(&disable_params));
       {
         std::lock_guard<std::mutex> lk(state->drain_mu);
-        process_pc_sampling_data(state.get());
+        process_pc_sampling_data(state.get(), state->pc_data);
       }
     }
   }
 
   write_json();
+  for (char* name : g_function_names) free(name);
+  g_function_names.clear();
 }
 
 static void CUPTIAPI callback_handler(void* userdata, CUpti_CallbackDomain domain, CUpti_CallbackId cbid,
@@ -1162,12 +1198,8 @@ static void CUPTIAPI callback_handler(void* userdata, CUpti_CallbackDomain domai
       const CUpti_CallbackData* info = (const CUpti_CallbackData*)cbdata;
       const bool is_launch =
           (cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel || cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz
-#if defined(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx)
            || cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx
-#endif
-#if defined(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz)
            || cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz
-#endif
           );
       if (is_launch) {
         if (info->callbackSite == CUPTI_API_ENTER) {
@@ -1216,7 +1248,7 @@ static void CUPTIAPI callback_handler(void* userdata, CUpti_CallbackDomain domai
             (void)CUPTI_TRY(cuptiPCSamplingDisable(&disable_params));
             {
               std::lock_guard<std::mutex> lk(state->drain_mu);
-              process_pc_sampling_data(state.get());
+              process_pc_sampling_data(state.get(), state->pc_data);
             }
           }
         }
@@ -1260,8 +1292,6 @@ static void initialize_once() {
     }
   }
 
-  std::atexit(finalize);
-
   maybe_enable_kernel_activity();
 
   CUpti_SubscriberHandle subscriber;
@@ -1270,13 +1300,9 @@ static void initialize_once() {
   (void)CUPTI_TRY(cuptiEnableDomain(1, subscriber, CUPTI_CB_DOMAIN_DRIVER_API));
   (void)CUPTI_TRY(cuptiEnableDomain(1, subscriber, CUPTI_CB_DOMAIN_RUNTIME_API));
   (void)CUPTI_TRY(cuptiEnableDomain(1, subscriber, CUPTI_CB_DOMAIN_RESOURCE));
-#if defined(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx)
   (void)CUPTI_TRY(cuptiEnableCallback(1, subscriber, CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx));
-#endif
-#if defined(CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz)
   (void)CUPTI_TRY(cuptiEnableCallback(1, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
                                       CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz));
-#endif
 
   (void)CUPTI_TRY(cuptiEnableCallback(1, subscriber, CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_CONTEXT_CREATED));
   (void)CUPTI_TRY(cuptiEnableCallback(1, subscriber, CUPTI_CB_DOMAIN_RESOURCE,

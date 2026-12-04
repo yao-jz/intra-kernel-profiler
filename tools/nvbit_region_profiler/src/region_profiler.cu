@@ -1018,6 +1018,15 @@ static bool parse_marker_in_sass(const char* sass, uint32_t* region_id, bool* is
     *region_id = static_cast<uint32_t>(std::strtoul(pos, nullptr, 10));
     return true;
   }
+  // Inline-asm markers: PTX `pmevent.mask <imm16>` lowers to `PMTRIG 0x<imm16>`;
+  // bit 15 = push, low 15 bits = region id.
+  pos = std::strstr(sass, "PMTRIG 0x");
+  if (pos) {
+    unsigned long imm = std::strtoul(pos + 7, nullptr, 16);
+    *is_push = (imm & 0x8000u) != 0;
+    *region_id = static_cast<uint32_t>(imm & 0x7fffu);
+    return true;
+  }
   return false;
 }
 
