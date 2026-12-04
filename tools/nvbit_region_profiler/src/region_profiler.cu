@@ -1045,7 +1045,8 @@ static uint32_t classify_instr(Instr* instr) {
   const char* sass = instr->getSass();
   const auto mem_type = instr->getMemorySpace();
 
-  if (op_has(op, "WGMMA") || op_has(op, "HMMA") || op_has(op, "MMA") || op_has(sass, "WGMMA") || op_has(sass, "HMMA")) {
+  // Tensor-core ops are the *MMA opcodes (HGMMA, HMMA, IMMA, ...); HFMA2.MMA is an FP16 FMA.
+  if (op_has(op_short, "MMA")) {
     return kInstClassTensorWgmma;
   }
   if (op_has(op, "CP.ASYNC") || op_has(op, "CPASYNC") || op_has(op, "LDGSTS") || op_has(op, "TMA") ||
@@ -1065,7 +1066,10 @@ static uint32_t classify_instr(Instr* instr) {
     if (mem_type == InstrType::MemorySpace::LOCAL) {
       return instr->isLoad() ? kInstClassLdLocal : kInstClassStLocal;
     }
-    return instr->isLoad() ? kInstClassLdGlobal : kInstClassStGlobal;
+    if (mem_type == InstrType::MemorySpace::GLOBAL || mem_type == InstrType::MemorySpace::GENERIC) {
+      return instr->isLoad() ? kInstClassLdGlobal : kInstClassStGlobal;
+    }
+    return kInstClassOther;  // constant (LDC), texture, surface
   }
 
   if (op_has(op, ".F32") || op_has(op, "FADD") || op_has(op, "FFMA") || op_has(op, "FMUL") || op_has(op, "FMA") ||
@@ -1098,7 +1102,7 @@ static uint32_t classify_pipe(Instr* instr) {
   if (is_branch_opcode(op_short)) return kInstPipeBranch;
   if (op_has(op_short, "BAR") || op_has(op, "BAR") || op_has(op, "MBAR")) return kInstPipeBarrier;
   if (op_has(op, "MEMBAR")) return kInstPipeMembar;
-  if (op_has(op, "WGMMA") || op_has(op, "HMMA") || op_has(op, "MMA") || op_has(sass, "WGMMA") || op_has(sass, "HMMA")) {
+  if (op_has(op_short, "MMA")) {
     return kInstPipeTensor;
   }
   if (op_has(op, "CP.ASYNC") || op_has(op, "CPASYNC") || op_has(op, "LDGSTS") || op_has(op, "TMA") ||
@@ -2570,6 +2574,7 @@ extern "C" void nvbit_at_init() {
     }
     if (mode_str.find("pcmap") != std::string::npos) {
       g_mode |= kModePcMap;
+      g_enable_inst_exec = true;  // per-region instruction counts
     }
   }
   // If we want per-region SASS slices, we must collect pc->region mapping.
