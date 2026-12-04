@@ -280,15 +280,17 @@ class HostSession {
     ensure_parent_dir_for_file(path);
     std::ofstream out(path);
     out.exceptions(std::ios::failbit | std::ios::badbit);
-    out << "{\"displayTimeUnit\":\"ns\",\"traceEvents\":[\n";
+    const uint64_t min_ts = ordered[0].ts;
+    // Event ts values are (raw globaltimer - min_ts) * scale. Keep the raw base so that the trace
+    // can be aligned with other GPU-clock data (e.g. CUPTI PM sampling timestamps).
+    out << "{\"displayTimeUnit\":\"ns\",\"otherData\":{\"ikp_base_globaltimer\":" << min_ts
+        << ",\"ikp_scale\":" << opt.scale << "},\"traceEvents\":[\n";
     bool first = true;
     auto emit = [&](const std::string& json_obj) {
       if (!first) out << ",\n";
       first = false;
       out << json_obj;
     };
-
-    const uint64_t min_ts = ordered[0].ts;
 
     // Name processes/threads so UI shows SM/block/warp clearly.
     std::vector<uint32_t> used_pids;
