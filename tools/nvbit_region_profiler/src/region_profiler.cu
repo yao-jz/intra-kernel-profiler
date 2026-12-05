@@ -1039,6 +1039,43 @@ static bool is_branch_opcode(const char* op_short) {
          op_eq(op_short, "SSY") || op_eq(op_short, "PBK") || op_eq(op_short, "PCNT");
 }
 
+// Opcode families (NVIDIA's instruction set reference), matched on the short opcode or the full one.
+static bool is_membar(const char* op_short) {
+  return op_eq(op_short, "MEMBAR") || op_eq(op_short, "FENCE") || op_eq(op_short, "ERRBAR") ||
+         op_eq(op_short, "CGAERRBAR") || op_eq(op_short, "CCTL");
+}
+
+// Block barriers, scoreboard/warpgroup waits and mbarrier operations (SYNCS.ARRIVE, SYNCS.PHASECHK, ...).
+static bool is_barrier(const char* op, const char* op_short) {
+  return op_has(op_short, "BAR") || op_has(op, "BAR") || op_has(op_short, "SYNCS");
+}
+
+static bool is_conversion(const char* op_short) {
+  return op_eq(op_short, "F2F") || op_eq(op_short, "F2I") || op_eq(op_short, "I2F") || op_eq(op_short, "I2I") ||
+         op_eq(op_short, "FRND") || op_eq(op_short, "I2FP") || op_eq(op_short, "F2FP") || op_eq(op_short, "I2IP");
+}
+
+static bool is_fp64(const char* op) {
+  return op_has(op, ".F64") || op_has(op, "DADD") || op_has(op, "DMUL") || op_has(op, "DFMA") || op_has(op, "DSETP");
+}
+
+static bool is_fp16(const char* op) {
+  return op_has(op, ".F16") || op_has(op, "HFMA") || op_has(op, "HADD") || op_has(op, "HMUL") || op_has(op, "HMNMX") ||
+         op_has(op, "HSET");
+}
+
+static bool is_fp32(const char* op) {
+  return op_has(op, ".F32") || op_has(op, "FADD") || op_has(op, "FFMA") || op_has(op, "FMUL") || op_has(op, "FMA") ||
+         op_has(op, "FSET") || op_has(op, "FMNMX") || op_has(op, "FSEL") || op_has(op, "FCHK") || op_has(op, "FSWZADD");
+}
+
+static bool is_int(const char* op) {
+  return op_has(op, "IADD") || op_has(op, "IMAD") || op_has(op, "IMUL") || op_has(op, "ISCADD") || op_has(op, "ISETP") ||
+         op_has(op, "LOP") || op_has(op, "SHF") || op_has(op, "SEL") || op_has(op, "LEA") || op_has(op, "IABS") ||
+         op_has(op, "IMNMX") || op_has(op, "POPC") || op_has(op, "FLO") || op_has(op, "BREV") || op_has(op, "SGXT") ||
+         op_has(op, "BMSK");
+}
+
 static uint32_t classify_instr(Instr* instr) {
   const char* op = instr->getOpcode();
   const char* op_short = instr->getOpcodeShort();
@@ -1056,8 +1093,8 @@ static uint32_t classify_instr(Instr* instr) {
   if (op_eq(op_short, "CALL")) return kInstClassCall;
   if (op_eq(op_short, "RET") || op_eq(op_short, "EXIT")) return kInstClassRet;
   if (is_branch_opcode(op_short)) return kInstClassBranch;
-  if (op_has(op_short, "BAR") || op_has(op, "BAR")) return kInstClassBarrier;
-  if (op_has(op, "MEMBAR")) return kInstClassMembar;
+  if (is_membar(op_short)) return kInstClassMembar;  // before the barriers: MEMBAR contains "BAR"
+  if (is_barrier(op, op_short)) return kInstClassBarrier;
 
   if (instr->isLoad() || instr->isStore()) {
     if (mem_type == InstrType::MemorySpace::SHARED || mem_type == InstrType::MemorySpace::DISTRIBUTED_SHARED) {
@@ -1072,14 +1109,10 @@ static uint32_t classify_instr(Instr* instr) {
     return kInstClassOther;  // constant (LDC), texture, surface
   }
 
-  if (op_has(op, ".F32") || op_has(op, "FADD") || op_has(op, "FFMA") || op_has(op, "FMUL") || op_has(op, "FMA") ||
-      op_has(op, "FSET") || op_has(op, "FSETP")) {
-    return kInstClassAluFp32;
-  }
-  if (op_has(op, "IADD") || op_has(op, "IMAD") || op_has(op, "IMUL") || op_has(op, "ISCADD") || op_has(op, "ISETP") ||
-      op_has(op, "LOP") || op_has(op, "SHF") || op_has(op, "SEL")) {
-    return kInstClassAluInt;
-  }
+  // FP64, FP16 and conversions have no class of their own (see the pipes).
+  if (is_conversion(op_short) || is_fp64(op) || is_fp16(op)) return kInstClassOther;
+  if (is_fp32(op)) return kInstClassAluFp32;
+  if (is_int(op)) return kInstClassAluInt;
   return kInstClassOther;
 }
 
@@ -1087,8 +1120,6 @@ static uint32_t classify_pipe(Instr* instr) {
   const char* op = instr->getOpcode();
   const char* op_short = instr->getOpcodeShort();
   const char* sass = instr->getSass();
-  const auto mem_type = instr->getMemorySpace();
-  (void)mem_type;
 
   if (instr->isLoad()) return kInstPipeLd;
   if (instr->isStore()) return kInstPipeSt;
@@ -1100,8 +1131,8 @@ static uint32_t classify_pipe(Instr* instr) {
     return kInstPipeCallRet;
   }
   if (is_branch_opcode(op_short)) return kInstPipeBranch;
-  if (op_has(op_short, "BAR") || op_has(op, "BAR") || op_has(op, "MBAR")) return kInstPipeBarrier;
-  if (op_has(op, "MEMBAR")) return kInstPipeMembar;
+  if (is_membar(op_short)) return kInstPipeMembar;  // before the barriers: MEMBAR contains "BAR"
+  if (is_barrier(op, op_short)) return kInstPipeBarrier;
   if (op_has(op_short, "MMA")) {
     return kInstPipeTensor;
   }
@@ -1110,24 +1141,17 @@ static uint32_t classify_pipe(Instr* instr) {
     return kInstPipeSpecial;
   }
   if (op_has(op, "ULDC") || op_has(op, "LDC")) return kInstPipeUniform;
+  // Transcendentals and the F2F/F2I/I2F conversions run on the XU; I2FP/F2FP on the ALU.
   if (op_has(op, "MUFU") || op_has(op, "RCP") || op_has(op, "RSQ") || op_has(op, "EX2") || op_has(op, "LG2") ||
-      op_has(op, "SIN") || op_has(op, "COS")) {
+      op_has(op, "SIN") || op_has(op, "COS") || op_eq(op_short, "F2F") || op_eq(op_short, "F2I") ||
+      op_eq(op_short, "I2F") || op_eq(op_short, "FRND") || op_eq(op_short, "I2I")) {
     return kInstPipeSfu;
   }
-  if (op_has(op, ".F64") || op_has(op, "DADD") || op_has(op, "DMUL") || op_has(op, "DFMA")) {
-    return kInstPipeFp64;
-  }
-  if (op_has(op, ".F16") || op_has(op, "HFMA") || op_has(op, "HADD") || op_has(op, "HMUL")) {
-    return kInstPipeFp16;
-  }
-  if (op_has(op, ".F32") || op_has(op, "FADD") || op_has(op, "FFMA") || op_has(op, "FMUL") || op_has(op, "FMA") ||
-      op_has(op, "FSET") || op_has(op, "FSETP")) {
-    return kInstPipeFp32;
-  }
-  if (op_has(op, "IADD") || op_has(op, "IMAD") || op_has(op, "IMUL") || op_has(op, "ISCADD") || op_has(op, "ISETP") ||
-      op_has(op, "LOP") || op_has(op, "SHF") || op_has(op, "SEL")) {
-    return kInstPipeInt;
-  }
+  if (op_eq(op_short, "I2FP") || op_eq(op_short, "F2FP") || op_eq(op_short, "I2IP")) return kInstPipeInt;
+  if (is_fp64(op)) return kInstPipeFp64;
+  if (is_fp16(op)) return kInstPipeFp16;
+  if (is_fp32(op)) return kInstPipeFp32;
+  if (is_int(op)) return kInstPipeInt;
   return kInstPipeOther;
 }
 
