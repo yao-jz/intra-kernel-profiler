@@ -766,6 +766,90 @@ calibration; `--align kernel-start` aligns the first trace event to the kernel s
 calibration exists) and prints, per IKP region, the metrics weighted by how much warp time that
 region spends in each sample, plus a per-sample view with the dominant region.
 
+### Per-region attribution: `scripts/ikp_pmsamp_regions.py`
+
+The summarizer's overlay weights each sample by the warp time of a region. That mixes the regions that run at
+the same time, and it trusts the probe calibration (+-0.4 us) for the clock. `ikp_pmsamp_regions.py` attributes
+the samples of one launch to the regions of an IKP trace of the same launch, with a model and an uncertainty:
+
+```bash
+python3 scripts/ikp_pmsamp_regions.py pmsamp.json trace.json --json regions.json [--trace-out pm_trace.json]
+```
+
+- **Activity.** Every warp is in its innermost open region at any time, or in `<unmarked>` while its CTA runs,
+  so the regions partition the warp time. Per sample window, `warps[r]` is the average number of warps in
+  region r (exact integrals of the trace, not a per-sample guess).
+- **Model.** For a counter that adds up over concurrent work (`.sum` counters such as `dram__bytes_read.sum`,
+  `*.pct_of_peak_sustained_elapsed`, `*.per_cycle_elapsed`, `*.per_second`):
+  `counter(t) = sum_r rate_r * warps_r(t)`, `rate_r >= 0`, fitted to all samples by non-negative least squares
+  (samples weighted by length). Each sample is then split by `rate_r * warps_r(t)`, so the attributed values
+  add up exactly to what PM sampling measured. Per region and metric: `value` (the metric while the region runs,
+  scaled to the kernel's average warps: what the GPU would show if only this region ran), `total` (counters,
+  e.g. bytes) or `share`, `stderr` (standard error of `value` from the fit), `overlap` (the summarizer's
+  warp-time-weighted mean, for comparison), and per metric the fit's `r2`. Ratios (hit rates,
+  `per_cycle_active`, `pct_of_peak_sustained_active`) do not add up; they get the warp-time-weighted mean only.
+- **Clock.** `--align regions` (default when `sm__cycles_active.avg...` was sampled) first shifts the samples
+  around the probe calibration so that the sampled SM activity at the end of the kernel matches the one that
+  the CTA lifetimes predict (`otherData.cta_spans` `[[block, sm, start, end]]`, else first to last event of
+  each block; also reports `sm_count_estimate`, which must be the number of SMs). Only the end: a CTA counts as
+  active some 500 ns before its first instruction, so the start edge gave shifts 450-550 ns later on GH200.
+  Then it refines the shift, and fits a lag per metric (`lag_ns` in `fit`: tensor counters lag the warps by
+  about 250 ns, DRAM reads lead the end of a load region), so that the regions explain the counters best. Both
+  searches climb from their start to the nearest maximum within less than half a median region: alternating
+  regions also fit a shift by one region's length, with their labels swapped. `--align sm`, `clock`
+  (calibration only) and `kernel-start` do less.
+- **Views.** `bubbles`: the samples in which `--bubble-metric` (default the tensor pipe) is below
+  `--bubble-fraction` (0.5) of its p90, and which regions every warp role (`--warps-per-role` warps, default
+  4: a warp group) is in then and otherwise. `ctas`: lifetimes, start spread, tail (end of the last CTA after
+  90% have ended), the `--stragglers` CTAs that end last, how busy the SMs are. `phases`: the region mix and the
+  metrics of `--phases` slices of the kernel. `--trace-out` writes the trace with the samples and their
+  attribution as counter tracks (Perfetto).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--capture`, `--kernel` | the capture that overlaps the trace most | which launch |
+| `--metrics` | all | comma list of metric substrings |
+| `--method` | `nnls` | `nnls` or `overlap`: what `value`, `total` and the counter tracks use |
+| `--align` | `auto` | `regions`, `sm`, `clock`, `kernel-start` |
+| `--align-metric` | `sm__cycles_active.avg` | the SM-activity metric |
+| `--align-search-ns`, `--align-step-ns` | 2000, 8 | search of `--align sm` around the calibration |
+| `--align-edge` | `end` | `end`, `start` or `both`: which SM-activity edge `--align sm` matches |
+| `--refine-search-ns`, `--refine-step-ns` | 2000, 16 | search of `--align regions` around `--align sm` (at most 0.45 x the median region) |
+| `--lag-ns` | 0 | all counters lag the warps by this much |
+| `--metric-lag-ns` | 1000 | fit one lag per metric within +- this (same limit; 0: off) |
+| `--warps-per-role` | 4 | warps of one role in `bubbles` |
+| `--bubble-metric`, `--bubble-fraction` | `pipe_tensor`, 0.5 | what a bubble is |
+| `--phases`, `--stragglers` | 8, 5 | sizes of the views |
+| `--per-sample` | off | also the activity and attribution of every sample in the JSON |
+| `--trace-out`, `--json` | none | outputs |
+
+Validation with `examples/pmsamp/phases.cu` (GH200, one CTA of 8 warps per SM, 1.1 GB read once in "stream",
+dependent FMAs without memory in "fma"; default 12 metrics plus `sm__cycles_elapsed.avg`):
+
+| Case | "stream" / "fma" event | interval | DRAM read: PM total vs truth | DRAM read in "stream" (nnls / overlap) | FMA pipe "stream" / "fma" (nnls), R2 |
+|---|---|---|---|---|---|
+| 16 rounds | 29.7 / 9.7 us | 500 ns | +0.06% | 99.2% / 88.9% | 1.2% / 30.4%, 0.97 |
+| same, CTAs skewed (`--skew=20000`) | 28.6 / 9.6 us | 500 ns | +0.04% | 97.8% / 68.1% | 1.1% / 25.6%, 0.99 |
+| short phases (`--load_iters=1 --fma_iters=512 --rounds=128`) | 3.7 / 1.3 us | 200 / 500 / 1000 ns | +0.01% | 91.7 / 90.2 / 93.0% (overlap at 500 ns: 73.9%) | 0.4 / 0.3 / 0.0% vs 18.9-20.4% |
+| very short (same, `--fma_iters=128`) | 3.8 / 0.42 us | 500 ns | +0.01% | 87.7% / 88.9% | 1.3% / 17.4% |
+
+The total that PM sampling measures is exact; the split is exact to about 1% when the phases are long
+compared to the interval, and nnls beats the overlap weighting most when the CTAs are out of phase (97.7% vs
+68.1%). With phases of a few us, 7-12% of the DRAM bytes go to the region that follows (DRAM R2 0.55-0.73):
+the model assumes a rate per warp, but a saturated DRAM gives the remaining streaming warps more bandwidth
+when others leave, and a load region reads DRAM early and waits for the data late. The fitted clock was
+140-510 ns from the probe calibration (its +-0.35 us); the SM activity matched the CTA lifetimes with
+R2 = 0.99 and `sm_count_estimate` 132.0 in every run.
+
+Notes:
+
+- Counters are device-wide: anything else on the GPU lands in the regions. A bandwidth- or pipe-saturated
+  resource breaks the linear model near region boundaries (above); `stderr` and `r2` show it.
+- Regions must be able to vary independently: two regions that always run in the same proportion cannot be
+  separated (large `stderr`).
+- A region ends where its record executes, not where its memory traffic ends: make the end record depend on
+  the loaded data (`asm volatile("" :: "f"(acc))` in the example) if the boundary must be exact.
+
 ### Limits Measured on H200 (GH100, 132 SMs)
 
 | Item | Result |
@@ -1123,6 +1207,11 @@ This is useful when:
 
 Post-processing scripts for merging, validating, and visualizing CUPTI outputs are
 in the top-level `scripts/` directory.
+
+### `ikp_pmsamp_regions.py` — PM Samples per Trace Region
+
+Attributes the PM samples of one launch to the regions of an IKP trace (non-negative least squares on the warp
+time per region, clock aligned on the SM activity); see Collector 4.
 
 ### `ikp_cupti_sassmetrics_merge.py` — Region-Level SASS Metrics
 

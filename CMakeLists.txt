@@ -31,6 +31,9 @@ if (IKP_BUILD_EXAMPLES)
 
   add_executable(ikp_gemm_demo examples/gemm/tiled_gemm.cu)
   target_link_libraries(ikp_gemm_demo PRIVATE intra_kernel_profiler_headers CUDA::cudart)
+
+  add_executable(ikp_pmsamp_phases examples/pmsamp/phases.cu)
+  target_link_libraries(ikp_pmsamp_phases PRIVATE intra_kernel_profiler_headers CUDA::cudart)
 endif()
 
 if (IKP_BUILD_TOOLS)

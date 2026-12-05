@@ -607,6 +607,7 @@ CUDA_INJECTION64_PATH=tools/cupti_region_profiler/ikp_cupti_pmsamp.so \
 IKP_CUPTI_PMSAMP_OUT=./pmsamp_raw.json IKP_CUPTI_PMSAMP_KERNEL_REGEX=your_kernel \
 ./your_kernel
 python3 scripts/ikp_pmsamp_summarize.py pmsamp_raw.json --buckets 20 [--ikp-trace trace.json]
+python3 scripts/ikp_pmsamp_regions.py pmsamp_raw.json trace.json --json regions.json   # per region
 ```
 
 See [`docs/cupti_guide.md`](docs/cupti_guide.md) for modes, knobs and limits.
