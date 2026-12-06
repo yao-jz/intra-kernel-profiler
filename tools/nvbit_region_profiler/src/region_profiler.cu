@@ -1035,8 +1035,9 @@ static bool op_has(const char* s, const char* token) { return s && token && std:
 static bool op_eq(const char* s, const char* token) { return s && token && std::strcmp(s, token) == 0; }
 
 static bool is_branch_opcode(const char* op_short) {
-  return op_eq(op_short, "BRA") || op_eq(op_short, "BRX") || op_eq(op_short, "JMP") || op_eq(op_short, "JMX") ||
-         op_eq(op_short, "SSY") || op_eq(op_short, "PBK") || op_eq(op_short, "PCNT");
+  return op_eq(op_short, "BRA") || op_eq(op_short, "BRX") || op_eq(op_short, "BRXU") || op_eq(op_short, "JMP") ||
+         op_eq(op_short, "JMX") || op_eq(op_short, "JMXU") || op_eq(op_short, "SSY") || op_eq(op_short, "PBK") ||
+         op_eq(op_short, "PCNT");
 }
 
 // Opcode families (NVIDIA's instruction set reference), matched on the short opcode or the full one.
