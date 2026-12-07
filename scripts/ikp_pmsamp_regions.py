@@ -156,6 +156,22 @@ def fit(x, rate, dt):
     return beta, stderr, (1 - resid @ resid / tss) if tss > 0 else None, resid
 
 
+def vif(x, dt):
+    """Variance inflation factor of every column of x (samples weighted by length): 1 / (1 - R2) of the column
+    regressed on the others (uncentered). Large: the column is nearly a combination of the others, so its rate (and
+    the split of a counter between it and them) is not identifiable from these samples."""
+    xw = x * np.sqrt(dt)[:, None]
+    out = []
+    for i in range(x.shape[1]):
+        y, rest = xw[:, i], np.delete(xw, i, axis=1)
+        if y @ y <= 0:
+            out.append(None)
+            continue
+        resid = y - rest @ np.linalg.lstsq(rest, y, rcond=None)[0] if rest.shape[1] else y
+        out.append(float(min(y @ y / max(resid @ resid, 1e-300), 1e12)))
+    return out
+
+
 def nearest_max(scores):
     """Index of the maximum of `scores` that a climb from the middle reaches, or the middle if the climb ends at the
     edge: periodic phases also fit a shift by a region's length (with the regions swapped)."""
@@ -205,6 +221,9 @@ def align(cap, data, base, spans, metrics, args):
         mode = "regions" if sm_metric else "clock" if shift is not None else "kernel-start"
     if mode in ("sm", "regions") and not sm_metric:
         sys.exit(f"--align {mode} needs a sampled metric that contains {args.align_metric!r}")
+    if shift is not None and not cap["kernel_start_ns"] - 10_000 <= first + shift <= cap["kernel_end_ns"]:
+        info["calibration_rejected"] = "puts the first CTA outside the CUPTI kernel (offset jumped between probes?)"
+        shift = None  # seen on H100: the calibrations of one process differed by 1.7 s
     if mode == "kernel-start" or shift is None:  # also the start of a fit without calibration
         shift, mode = cap["kernel_start_ns"] - int(first), mode if mode in ("sm", "regions") else "kernel-start"
     info["method"] = mode
@@ -263,6 +282,13 @@ def main():
     ap.add_argument("--refine-step-ns", type=int, default=16)
     ap.add_argument("--lag-ns", type=float, default=0, help="all counters lag the warps by this much")
     ap.add_argument("--metric-lag-ns", type=int, default=1000, help="fit a lag per metric within +- this (0: off)")
+    ap.add_argument("--rates-from", default=None,
+                    help="report (--json) of another run of the kernel whose per-warp rates (fit.<metric>.rates) split "
+                         "this run's counters instead of a fit, e.g. a run whose roles were made to vary (gated)")
+    ap.add_argument("--zero", default=None,
+                    help="regex of regions whose rate is 0 for every additive counter (e.g. a sleep that only waits): "
+                         "roles resident all the time have states that add up to their warps, so one known state "
+                         "per role makes the others identifiable")
     ap.add_argument("--warps-per-role", type=int, default=4, help="warps of one role (4: a warp group)")
     ap.add_argument("--bubble-metric", default="pipe_tensor", help="metric substring whose low samples are bubbles")
     ap.add_argument("--bubble-fraction", type=float, default=0.5, help="bubble: below this fraction of its p90")
@@ -307,6 +333,8 @@ def main():
         return max(args.refine_step_ns, min(reach, half_region)) // args.refine_step_ns * args.refine_step_ns
 
     samples = [s for s in cap["samples"] if s["end_ns"] - shift > t_first and s["start_ns"] - shift < t_last and s["end_ns"] > s["start_ns"]]
+    if not samples:
+        sys.exit(f"no PM sample of capture {cap.get('capture_id')} overlaps the trace (shift {shift} ns)")
     rates = {m: rate_of(m, samples) for m in metrics}
     r2_of = lambda result: -1.0 if result[2] is None else result[2]
     additive = {m: kr for m, kr in rates.items() if ADDITIVE.search(m) and kr[0].any()}
@@ -320,6 +348,7 @@ def main():
         d = float(deltas[i]) + vertex(scores, i, args.refine_step_ns)
         shift -= round(d)
         alignment.update({"refine_shift_ns": round(d, 1), "mean_r2": round(float(scores[i]), 4)})
+    fitted = np.array([not (args.zero and re.search(args.zero, r)) for r in regions], float)  # 0: rate fixed at 0
     a, b, warps = activity(shift)
     dt = b - a
     x = warps.sum(axis=2)
@@ -332,6 +361,12 @@ def main():
         "regions": {r: {"warp_time_share": round(warp_ns[i] / warp_ns.sum(), 4), "metrics": {}} for i, r in enumerate(regions)},
         "fit": {},
     }
+    for r, v, f in zip(regions, vif(x * fitted, dt), fitted):
+        report["regions"][r]["vif"] = None if v is None or not f else round(v, 2)
+    source = None
+    if args.rates_from:
+        with open(args.rates_from) as f:
+            source = json.load(f)["fit"]
     for r in regions:
         durations = [e - s for n, s, e, _, _ in events if n == r]
         if durations:
@@ -352,12 +387,19 @@ def main():
             continue
         if args.metric_lag_ns:  # units lag the warps by different times (e.g. DRAM vs SM): the best lag per metric
             lags = np.arange(-limit(args.metric_lag_ns), limit(args.metric_lag_ns) + 1, args.refine_step_ns)
-            lag = int(lags[nearest_max([r2_of(fit(activity(shift + int(l))[2].sum(axis=2)[keep], rs, ws)) for l in lags])])
+            lag = int(lags[nearest_max([r2_of(fit(activity(shift + int(l))[2].sum(axis=2)[keep] * fitted, rs, ws)) for l in lags])])
             xs = activity(shift + lag)[2].sum(axis=2)[keep]
             overlap = (amount[:, None] * xs).sum(axis=0) / np.maximum((ws[:, None] * xs).sum(axis=0), 1e-30)
             report["fit"][m]["lag_ns"] = lag
-        beta, stderr, r2, resid = fit(xs, rs, ws)
-        report["fit"][m].update({"r2": round(r2, 4) if r2 is not None else None, "residual_rms": float(np.sqrt(resid @ resid / ws.sum()))})
+        beta, stderr, r2, resid = fit(xs * fitted, rs, ws)
+        if source is not None:  # another run's rates (regions it does not have: 0); its fit quality here
+            beta = np.array([source.get(m, {}).get("rates", {}).get(r, 0.0) for r in regions])
+            resid = (rs - xs @ beta) * np.sqrt(ws)
+            tss = ((rs - np.average(rs, weights=ws)) ** 2 * ws).sum()
+            r2, stderr = (1 - resid @ resid / tss) if tss > 0 else None, np.full(len(regions), np.nan)
+            report["fit"][m]["rates_from"] = args.rates_from
+        report["fit"][m].update({"r2": round(r2, 4) if r2 is not None else None, "residual_rms": float(np.sqrt(resid @ resid / ws.sum())),
+                                 "rates": {r: float(beta[i]) for i, r in enumerate(regions)}})
         model = xs * beta if args.method == "nnls" else xs
         model = np.where(model.sum(axis=1, keepdims=True) > 0, model, xs)
         share = model / np.maximum(model.sum(axis=1, keepdims=True), 1e-30)

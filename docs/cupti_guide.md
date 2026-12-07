@@ -817,6 +817,8 @@ python3 scripts/ikp_pmsamp_regions.py pmsamp.json trace.json --json regions.json
 | `--refine-search-ns`, `--refine-step-ns` | 2000, 16 | search of `--align regions` around `--align sm` (at most 0.45 x the median region) |
 | `--lag-ns` | 0 | all counters lag the warps by this much |
 | `--metric-lag-ns` | 1000 | fit one lag per metric within +- this (same limit; 0: off) |
+| `--zero` | none | regex of regions whose rate is 0 for every additive counter (e.g. a sleep that only waits) |
+| `--rates-from` | none | the `--json` report of another run of the kernel: its per-warp rates (`fit.<metric>.rates`) split this run's counters |
 | `--warps-per-role` | 4 | warps of one role in `bubbles` |
 | `--bubble-metric`, `--bubble-fraction` | `pipe_tensor`, 0.5 | what a bubble is |
 | `--phases`, `--stragglers` | 8, 5 | sizes of the views |
@@ -846,7 +848,18 @@ Notes:
 - Counters are device-wide: anything else on the GPU lands in the regions. A bandwidth- or pipe-saturated
   resource breaks the linear model near region boundaries (above); `stderr` and `r2` show it.
 - Regions must be able to vary independently: two regions that always run in the same proportion cannot be
-  separated (large `stderr`).
+  separated (large `stderr`). `regions.<r>.vif` (variance inflation factor of its warp count: 1 / (1 - R2) of it
+  regressed on the others) measures this; above ~10 the region's split is not identifiable. Warp-specialized roles
+  that are resident in every CTA for the whole kernel are the typical case, and splitting a role into states does
+  not help by itself: each role's states add up to its warps, so with two resident roles
+  `sum(states of role 1) = sum(states of role 2)` and one state per role needs a known rate. A role that waits in
+  a sleep (a region whose rate is 0, `--zero`) and roles made to vary independently (e.g. each role sleeping in its
+  own square wave of `%globaltimer`, the same phase on every SM) make the rates identifiable; `--rates-from` then
+  applies them to an unperturbed run. On an H100 the split of DRAM reads between two such roles (truth by
+  construction) was 1.046 / 0.861 of the truth with this, against an unidentifiable fit (vif ~500) without: the
+  rest is the roles' interference (a role alone ran 20% faster), which no linear split can remove.
+- The clock calibration of a capture is rejected (`alignment.calibration_rejected`, kernel-start is used instead)
+  when it puts the first CTA outside the CUPTI kernel: on H100 the offset of one process jumped by 1.7 s.
 - A region ends where its record executes, not where its memory traffic ends: make the end record depend on
   the loaded data (`asm volatile("" :: "f"(acc))` in the example) if the boundary must be exact.
 
